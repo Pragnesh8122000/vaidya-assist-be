@@ -17,11 +17,20 @@ function parsePagination(req) {
   return { paginate, skip, limit, page: paginate ? page || 1 : 1 };
 }
 
+// Every report reads one clinic only. An account without a clinic gets
+// nothing, not everything.
+function requireClinic(req, res) {
+  if (req.clinicId) return true;
+  res.status(403).json({ success: false, message: 'No clinic is associated with this account.' });
+  return false;
+}
+
 // Generate Appointment Report
 exports.getAppointmentReport = async (req, res, next) => {
   try {
+    if (!requireClinic(req, res)) return;
     const { startDate, endDate, status, format = 'json' } = req.query;
-    const query = {};
+    const query = { clinicId: req.clinicId };
 
     if (startDate && endDate) {
       query.date = { $gte: new Date(startDate), $lte: new Date(endDate) };
@@ -62,8 +71,9 @@ exports.getAppointmentReport = async (req, res, next) => {
 // Generate Patient Report
 exports.getPatientReport = async (req, res, next) => {
   try {
+    if (!requireClinic(req, res)) return;
     const { format = 'json', gender, bloodGroup } = req.query;
-    const query = {};
+    const query = { clinicId: req.clinicId };
     if (gender) query.gender = gender;
     if (bloodGroup) query.bloodGroup = bloodGroup;
 
@@ -91,8 +101,9 @@ exports.getPatientReport = async (req, res, next) => {
 // Generate Medicine Report
 exports.getMedicineReport = async (req, res, next) => {
   try {
+    if (!requireClinic(req, res)) return;
     const { format = 'json', category, lowStock } = req.query;
-    const query = {};
+    const query = { clinicId: req.clinicId };
     if (category) query.category = category;
     if (lowStock === 'true') {
       query.$expr = { $lte: ['$stock', '$lowStockThreshold'] };

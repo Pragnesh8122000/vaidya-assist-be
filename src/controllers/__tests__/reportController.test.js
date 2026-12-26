@@ -14,6 +14,7 @@ jest.mock('../../models/Medicine');
 function createRes() {
   const headers = {};
   return {
+    status: jest.fn().mockReturnThis(),
     setHeader: jest.fn((k, v) => { headers[k] = v; }),
     json: jest.fn().mockReturnThis(),
     send: jest.fn().mockReturnThis(),
@@ -54,7 +55,7 @@ describe('reportController SEC-9 CSV escaping', () => {
     ]));
     Appointment.countDocuments.mockResolvedValue(1);
 
-    const req = { query: { format: 'csv' } };
+    const req = { query: { format: 'csv' }, clinicId: 'clinic-a' };
     const res = createRes();
     const next = jest.fn();
 
@@ -76,7 +77,7 @@ describe('reportController SEC-9 CSV escaping', () => {
       { name: '=1+1', age: 40, gender: 'Male', phone: '555', email: 'a@b.com', bloodGroup: 'O+', address: '+5 5 5' },
     ]));
 
-    const req = { query: { format: 'csv' } };
+    const req = { query: { format: 'csv' }, clinicId: 'clinic-a' };
     const res = createRes();
     const next = jest.fn();
 
@@ -92,7 +93,7 @@ describe('reportController SEC-9 CSV escaping', () => {
       { name: '@evil', genericName: '', stock: 5, batchNumber: '', expiryDate: null, supplier: '-co', price: 10, category: '' },
     ]));
 
-    const req = { query: { format: 'csv' } };
+    const req = { query: { format: 'csv' }, clinicId: 'clinic-a' };
     const res = createRes();
     const next = jest.fn();
 
@@ -113,15 +114,15 @@ describe('reportController PERF-8 pagination', () => {
     Appointment.countDocuments.mockResolvedValue(25);
     Appointment.find.mockReturnValue(chain(Array(10).fill({ date: new Date(), time: '10:00' })));
 
-    const req = { query: { page: 2, limit: 10 } };
+    const req = { query: { page: 2, limit: 10 }, clinicId: 'clinic-a' };
     const res = createRes();
     const next = jest.fn();
 
     await getAppointmentReport(req, res, next);
 
-    expect(Appointment.countDocuments).toHaveBeenCalledWith({ deletedAt: null });
+    expect(Appointment.countDocuments).toHaveBeenCalledWith({ clinicId: 'clinic-a', deletedAt: null });
     const findArg = Appointment.find.mock.calls[0][0];
-    expect(findArg).toEqual({ deletedAt: null });
+    expect(findArg).toEqual({ clinicId: 'clinic-a', deletedAt: null });
     // skip/limit applied
     const chainObj = Appointment.find.mock.results[0].value;
     expect(chainObj.skip).toHaveBeenCalledWith(10);
@@ -134,7 +135,7 @@ describe('reportController PERF-8 pagination', () => {
     Appointment.countDocuments.mockResolvedValue(3);
     Appointment.find.mockReturnValue(chain([{ date: new Date(), time: '10:00' }]));
 
-    const req = { query: {} };
+    const req = { query: {}, clinicId: 'clinic-a' };
     const res = createRes();
     const next = jest.fn();
 
@@ -147,5 +148,51 @@ describe('reportController PERF-8 pagination', () => {
     const payload = res.json.mock.calls[0][0];
     expect(payload.pagination).toBeUndefined();
     expect(payload.total).toBe(3);
+  });
+});
+
+describe('reportController clinic scoping', () => {
+  const reports = [
+    ['appointments', getAppointmentReport, Appointment],
+    ['patients', getPatientReport, Patient],
+    ['medicines', getMedicineReport, Medicine],
+  ];
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  describe.each(reports)('%s report', (name, handler, Model) => {
+    it.each(['json', 'csv', 'excel', 'pdf'])('reads only the caller clinic (%s)', async (format) => {
+      // Stop at the query: only the filter matters here.
+      Model.find.mockImplementation(() => { throw new Error('stop'); });
+      Model.countDocuments.mockResolvedValue(0);
+
+      await handler({ query: { format }, clinicId: 'clinic-a' }, createRes(), jest.fn());
+
+      expect(Model.find.mock.calls[0][0]).toMatchObject({ clinicId: 'clinic-a' });
+      if (format === 'json') {
+        expect(Model.countDocuments.mock.calls[0][0]).toMatchObject({ clinicId: 'clinic-a' });
+      }
+    });
+
+    it('does not take the clinic from the query string', async () => {
+      Model.countDocuments.mockResolvedValue(0);
+      Model.find.mockReturnValue(chain([]));
+
+      await handler({ query: { clinicId: 'clinic-b' }, clinicId: 'clinic-a' }, createRes(), jest.fn());
+
+      expect(Model.find.mock.calls[0][0]).toMatchObject({ clinicId: 'clinic-a' });
+    });
+
+    it('refuses an account with no clinic', async () => {
+      const res = createRes();
+
+      await handler({ query: {} }, res, jest.fn());
+
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(Model.find).not.toHaveBeenCalled();
+      expect(Model.countDocuments).not.toHaveBeenCalled();
+    });
   });
 });
