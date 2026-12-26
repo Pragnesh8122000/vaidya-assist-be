@@ -2,6 +2,7 @@ const User = require('../models/User');
 const Role = require('../models/Role');
 const Patient = require('../models/Patient');
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const { generateToken, generateRefreshToken } = require('../utils/token');
 
 // Register (Doctor only - self registration)
@@ -39,6 +40,17 @@ exports.register = async (req, res, next) => {
   }
 };
 
+const GENDERS = ['Male', 'Female', 'Other'];
+
+// Accept any letter case; a blank answer means "not given". Anything else is
+// passed through for the model to reject.
+function normalizeGender(value) {
+  if (typeof value !== 'string') return value;
+  const given = value.trim();
+  if (!given) return undefined;
+  return GENDERS.find((g) => g.toLowerCase() === given.toLowerCase()) || given;
+}
+
 // Register Patient
 exports.registerPatient = async (req, res, next) => {
   try {
@@ -54,32 +66,42 @@ exports.registerPatient = async (req, res, next) => {
       return res.status(500).json({ success: false, message: 'Patient role not seeded.' });
     }
 
-    // Create User
-    const user = await User.create({
-      name,
-      email,
-      password,
-      phone,
-      role: patientRole._id
-    });
-
-    // Create Patient record (scoped to the clinic that owns this patient portal)
-    const patient = await Patient.create({
+    // Patient record, scoped to the clinic that owns this patient portal
+    const userId = new mongoose.Types.ObjectId();
+    const patientData = {
       name,
       email,
       phone,
       age,
-      gender,
+      gender: normalizeGender(gender),
       address,
       bloodGroup,
-      user: user._id,
-      createdBy: user._id, // Patient is technically created by themselves here
+      user: userId,
+      createdBy: userId, // Patient is technically created by themselves here
       clinicId: req.body.clinicId || undefined,
-    });
+    };
 
-    // Link Patient back to User
-    user.patientProfile = patient._id;
-    await user.save();
+    // Check the patient fields, then save the patient record before the login: a
+    // login without a patient record cannot be repaired by signing up again.
+    await new Patient(patientData).validate();
+    const patient = await Patient.create(patientData);
+
+    // Create User
+    let user;
+    try {
+      user = await User.create({
+        _id: userId,
+        name,
+        email,
+        password,
+        phone,
+        role: patientRole._id,
+        patientProfile: patient._id
+      });
+    } catch (error) {
+      await Patient.deleteOne({ _id: patient._id });
+      throw error;
+    }
 
     await user.ensureIdFields();
     const token = generateToken(user);
