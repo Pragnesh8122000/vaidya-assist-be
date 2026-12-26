@@ -61,11 +61,13 @@ exports.googleAuth = async (req, res, next) => {
     if (user) {
       // --- Existing account found: log them in. ---
 
-      // Account linking: if this account was previously password-only, update
-      // authProvider to 'both' so we know Google is now a linked method.
-      // If the account was already 'google' or 'both', this is a no-op.
+      // Account linking: sign-up never proved that whoever set the password
+      // owns this address, and Google just did. So the first Google sign-in on
+      // a password account drops the password. Accounts already 'google' or
+      // 'both' are left as they are.
       if (user.authProvider === 'password') {
-        user.authProvider = 'both';
+        user.password = undefined;
+        user.authProvider = 'google';
       }
       // Always update googleId if not yet set (e.g., first Google sign-in
       // for a password-created account).
