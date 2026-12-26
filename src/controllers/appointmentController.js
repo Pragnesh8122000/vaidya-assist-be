@@ -4,6 +4,7 @@ const { validateStatusTransition } = require('../models/Appointment');
 const { SLOT_TAKEN_MESSAGE } = require('../utils/appointmentSlots');
 const { startOfDayUTC, endOfDayUTC, getTodayRangeUTC } = require('../utils/date');
 const { buildAliasQuery } = require('../utils/resolveByIdOrCode');
+const emitDashboardRefresh = require('../utils/emitDashboardRefresh');
 
 // 4C-1: appointment status enum allow-list — unknown / object values are
 // ignored rather than passed into the Mongoose query.
@@ -253,6 +254,7 @@ exports.createAppointment = async (req, res, next) => {
       if (patientUserId) {
         io.to(`user:${patientUserId}`).emit('appointment:created', stripDoctorEmail(populated));
       }
+      emitDashboardRefresh(req, populated.clinicId || req.clinicId);
     }
 
     res.status(201).json({ success: true, data: populated });
@@ -369,6 +371,7 @@ exports.updateAppointment = async (req, res, next) => {
           io.to(`user:${patientUserId}`).emit('appointment:statusUpdate', { ...statusPayload, appointment: stripDoctorEmail(appointment) });
         }
       }
+      emitDashboardRefresh(req, appointment.clinicId || req.clinicId);
     }
 
     res.json({ success: true, data: appointment });
@@ -432,6 +435,7 @@ exports.setPrescription = async (req, res, next) => {
       if (patientUserId) {
         io.to(`user:${patientUserId}`).emit('prescription:updated', stripDoctorEmail(populated));
       }
+      emitDashboardRefresh(req, populated.clinicId || req.clinicId);
     }
 
     res.json({ success: true, data: populated });
@@ -472,6 +476,7 @@ exports.deleteAppointment = async (req, res, next) => {
       if (patientUserId) {
         io.to(`user:${patientUserId}`).emit('appointment:deleted', req.params.id);
       }
+      emitDashboardRefresh(req, appointment.clinicId || req.clinicId);
     }
 
     res.json({ success: true, message: 'Appointment deleted.' });

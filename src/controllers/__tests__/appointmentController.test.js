@@ -7,8 +7,10 @@ const {
   deleteAppointment,
 } = require('../appointmentController');
 const Appointment = require('../../models/Appointment');
+const Patient = require('../../models/Patient');
 
 jest.mock('../../models/Appointment');
+jest.mock('../../models/Patient');
 
 // A future date (today + N days, YYYY-MM-DD) used wherever a valid upcoming
 // booking date is needed. Hardcoded dates rot as the clock advances and start
@@ -122,6 +124,16 @@ describe('appointmentController create/update/delete', () => {
   function createApp() {
     return {
       get: jest.fn(),
+    };
+  }
+
+  function createAppWithIo() {
+    const emit = jest.fn();
+    const to = jest.fn().mockReturnValue({ emit });
+    return {
+      get: jest.fn().mockImplementation((key) => (key === 'io' ? { to } : undefined)),
+      __ioEmit: emit,
+      __ioTo: to,
     };
   }
 
@@ -262,6 +274,68 @@ describe('appointmentController create/update/delete', () => {
 
     expect(Appointment.findOne).toHaveBeenCalledWith({ $or: [{ _id: missingId }, { displayId: missingId }], clinicId: 'clinic-uuid', deletedAt: null });
     expect(res.status).toHaveBeenCalledWith(404);
+  });
+
+  it('createAppointment emits dashboard:refresh to the clinic room', async () => {
+    const created = { _id: 'apt-id' };
+    const populated = {
+      _id: 'apt-id',
+      clinicId: 'clinic-uuid',
+      patient: { _id: '507f1f77bcf86cd7994390aa', name: 'Amit' },
+    };
+
+    Appointment.create.mockResolvedValue(created);
+    Appointment.findById.mockReturnValue(createPopulateChain(populated, 3));
+    Patient.findById.mockReturnValue({
+      select: jest.fn().mockResolvedValue({ user: 'patient-user-id' }),
+    });
+
+    const app = createAppWithIo();
+    const req = {
+      body: { patient: 'patient-id', date: futureDate(), time: '10:00', reason: 'Checkup' },
+      user: { _id: 'doc-id', clinicId: 'clinic-uuid' },
+      clinicId: 'clinic-uuid',
+      app,
+    };
+    const res = createRes();
+    const next = jest.fn();
+
+    await createAppointment(req, res, next);
+
+    expect(app.__ioTo).toHaveBeenCalledWith('clinic:clinic-uuid');
+    expect(app.__ioEmit).toHaveBeenCalledWith('dashboard:refresh');
+  });
+
+  it('deleteAppointment emits dashboard:refresh after soft-delete', async () => {
+    const aptId = '507f1f77bcf86cd799439011';
+    const appointment = {
+      _id: aptId,
+      doctor: 'doc-id',
+      patient: '507f1f77bcf86cd7994390aa',
+      clinicId: 'clinic-uuid',
+      deletedAt: null,
+      save: jest.fn().mockResolvedValue(undefined),
+    };
+    Appointment.findOne.mockResolvedValue(appointment);
+    Patient.findById.mockReturnValue({
+      select: jest.fn().mockResolvedValue({ user: 'patient-user-id' }),
+    });
+
+    const app = createAppWithIo();
+    const req = {
+      params: { id: aptId },
+      user: { _id: 'doc-id', clinicId: 'clinic-uuid' },
+      clinicId: 'clinic-uuid',
+      app,
+    };
+    const res = createRes();
+    const next = jest.fn();
+
+    await deleteAppointment(req, res, next);
+
+    expect(appointment.deletedAt).toBeInstanceOf(Date);
+    expect(app.__ioTo).toHaveBeenCalledWith('clinic:clinic-uuid');
+    expect(app.__ioEmit).toHaveBeenCalledWith('dashboard:refresh');
   });
 
   it('getAppointment scopes by clinic', async () => {

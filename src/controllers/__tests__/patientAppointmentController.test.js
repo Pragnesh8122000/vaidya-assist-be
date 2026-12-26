@@ -67,7 +67,10 @@ describe('patientAppointmentController', () => {
     jest.clearAllMocks();
   });
 
-  it('getDoctors delegates to fetchDoctors', async () => {
+  it('getDoctors requires a patient profile and clinicId', async () => {
+    Patient.findById.mockReturnValue({
+      select: jest.fn().mockResolvedValue({ _id: 'pat-profile-id', clinicId: 'clinic-uuid' }),
+    });
     const result = {
       data: [{ _id: 'doc-1', name: 'Dr. Rajesh', role: { slug: 'doctor' } }],
       count: 1,
@@ -75,15 +78,34 @@ describe('patientAppointmentController', () => {
     };
     fetchDoctors.mockResolvedValue(result);
 
-    const req = { query: { search: 'Rajesh' } };
+    const req = { query: { search: 'Rajesh' }, user: { _id: 'pat-id', patientProfile: 'pat-profile-id' } };
     const res = createRes();
     const next = jest.fn();
 
     await getDoctors(req, res, next);
 
-    expect(fetchDoctors).toHaveBeenCalledWith({ search: 'Rajesh' });
+    expect(fetchDoctors).toHaveBeenCalledWith({ search: 'Rajesh', clinicId: 'clinic-uuid' });
     expect(res.json).toHaveBeenCalledWith({ success: true, ...result });
     expect(next).not.toHaveBeenCalled();
+  });
+
+  it('getDoctors rejects patients without a clinicId', async () => {
+    Patient.findById.mockReturnValue({
+      select: jest.fn().mockResolvedValue({ _id: 'pat-profile-id', clinicId: null }),
+    });
+
+    const req = { query: {}, user: { _id: 'pat-id', patientProfile: 'pat-profile-id' } };
+    const res = createRes();
+    const next = jest.fn();
+
+    await getDoctors(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
+      success: false,
+      message: expect.stringContaining('not assigned to a clinic'),
+    }));
+    expect(fetchDoctors).not.toHaveBeenCalled();
   });
 
   it('bookAppointment validates required fields', async () => {
@@ -115,7 +137,7 @@ describe('patientAppointmentController', () => {
     const populated = { _id: 'apt-id', doctor: { name: 'Dr. Rajesh' } };
 
     User.findById.mockReturnValue(createQueryChain(doctor));
-    Patient.findById.mockResolvedValue({ _id: 'pat-profile-id', name: 'Test Patient', dependents: [] });
+    Patient.findById.mockResolvedValue({ _id: 'pat-profile-id', name: 'Test Patient', clinicId: 'clinic-uuid', dependents: [] });
     Appointment.findOne.mockResolvedValue(null);
     Appointment.create.mockResolvedValue(created);
     Appointment.findById.mockReturnValue(createQueryChain(populated));
@@ -156,6 +178,40 @@ describe('patientAppointmentController', () => {
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
       message: 'Cannot book an appointment in the past.',
     }));
+  });
+
+  it('bookAppointment emits dashboard:refresh to the doctor clinic', async () => {
+    const doctor = {
+      _id: 'doc-id',
+      name: 'Dr. Rajesh',
+      role: { slug: 'doctor' },
+      clinicId: 'clinic-uuid',
+    };
+    const created = { _id: 'apt-id' };
+    const populated = { _id: 'apt-id', doctor: { name: 'Dr. Rajesh' } };
+
+    User.findById.mockReturnValue(createQueryChain(doctor));
+    Patient.findById.mockResolvedValue({ _id: 'pat-profile-id', name: 'Test Patient', clinicId: 'clinic-uuid', dependents: [] });
+    Appointment.findOne.mockResolvedValue(null);
+    Appointment.create.mockResolvedValue(created);
+    Appointment.findById.mockReturnValue(createQueryChain(populated));
+
+    const ioEmit = jest.fn();
+    const ioTo = jest.fn().mockReturnValue({ emit: ioEmit });
+
+    const req = {
+      body: { doctorId: 'doc-id', date: futureDate(), time: '10:00', reason: 'Checkup' },
+      user: { _id: 'pat-id', patientProfile: 'pat-profile-id' },
+      app: { get: jest.fn().mockReturnValue({ to: ioTo }) },
+    };
+    const res = createRes();
+    const next = jest.fn();
+
+    await bookAppointment(req, res, next);
+
+    expect(ioTo).toHaveBeenCalledWith('clinic:clinic-uuid');
+    expect(ioEmit).toHaveBeenCalledWith('dashboard:refresh');
+    expect(res.status).toHaveBeenCalledWith(201);
   });
 
   it('getPatientAppointments returns patient appointments', async () => {
@@ -215,5 +271,100 @@ describe('patientAppointmentController', () => {
       data: appointments,
       pagination: expect.objectContaining({ page: 2, limit: 10, total: 25, totalPages: 3, hasNextPage: true }),
     }));
+  });
+
+  it('cancelAppointment sets status, audit trail and emits to rooms', async () => {
+    const appointment = {
+      _id: 'apt-id',
+      patient: 'pat-profile-id',
+      doctor: 'doc-id',
+      clinicId: 'clinic-uuid',
+      status: 'Waiting',
+      save: jest.fn().mockResolvedValue(undefined),
+    };
+    const populated = {
+      _id: 'apt-id',
+      status: 'Cancelled',
+      clinicId: 'clinic-uuid',
+      doctor: { _id: 'doc-id', name: 'Dr. Rajesh' },
+      patient: { _id: 'pat-profile-id', name: 'Test Patient', phone: '+91-99999-99999' },
+    };
+
+    Appointment.findOne.mockResolvedValue(appointment);
+    Appointment.findById.mockReturnValue(createQueryChain(populated, { populateCalls: 2 }));
+
+    const ioEmit = jest.fn();
+    const ioTo = jest.fn().mockReturnValue({ emit: ioEmit });
+
+    const req = {
+      params: { id: 'apt-id' },
+      user: { _id: 'pat-id', patientProfile: 'pat-profile-id' },
+      app: { get: jest.fn().mockReturnValue({ to: ioTo }) },
+    };
+    const res = createRes();
+    const next = jest.fn();
+
+    await cancelAppointment(req, res, next);
+
+    expect(appointment.status).toBe('Cancelled');
+    expect(appointment.lastStatusChangedBy).toBe('pat-id');
+    expect(appointment.lastStatusChangedAt).toBeInstanceOf(Date);
+    expect(appointment.save).toHaveBeenCalled();
+    expect(ioTo).toHaveBeenCalledWith('user:doc-id');
+    expect(ioTo).toHaveBeenCalledWith('user:pat-id');
+    expect(ioTo).toHaveBeenCalledWith('clinic:clinic-uuid');
+    expect(ioEmit).toHaveBeenCalledWith('dashboard:refresh');
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true, data: populated }));
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('rescheduleAppointment updates date/time, audit trail and emits to rooms', async () => {
+    const newDate = futureDate();
+    const appointment = {
+      _id: 'apt-id',
+      patient: 'pat-profile-id',
+      doctor: 'doc-id',
+      clinicId: 'clinic-uuid',
+      status: 'Waiting',
+      date: new Date(),
+      time: '10:00',
+      save: jest.fn().mockResolvedValue(undefined),
+    };
+    const populated = {
+      _id: 'apt-id',
+      clinicId: 'clinic-uuid',
+      doctor: { _id: 'doc-id', name: 'Dr. Rajesh' },
+      patient: { _id: 'pat-profile-id', name: 'Test Patient', phone: '+91-99999-99999' },
+    };
+
+    Appointment.findOne.mockResolvedValue(appointment);
+    Appointment.findById.mockReturnValue(createQueryChain(populated, { populateCalls: 2 }));
+    isSlotTaken.mockResolvedValue(false);
+
+    const ioEmit = jest.fn();
+    const ioTo = jest.fn().mockReturnValue({ emit: ioEmit });
+
+    const req = {
+      params: { id: 'apt-id' },
+      body: { date: newDate, time: '14:30' },
+      user: { _id: 'pat-id', patientProfile: 'pat-profile-id' },
+      app: { get: jest.fn().mockReturnValue({ to: ioTo }) },
+    };
+    const res = createRes();
+    const next = jest.fn();
+
+    await rescheduleAppointment(req, res, next);
+
+    expect(appointment.time).toBe('14:30');
+    expect(appointment.lastStatusChangedBy).toBe('pat-id');
+    expect(appointment.lastStatusChangedAt).toBeInstanceOf(Date);
+    expect(appointment.save).toHaveBeenCalled();
+    expect(isSlotTaken).toHaveBeenCalledWith('doc-id', newDate, '14:30', 'apt-id');
+    expect(ioTo).toHaveBeenCalledWith('user:doc-id');
+    expect(ioTo).toHaveBeenCalledWith('user:pat-id');
+    expect(ioTo).toHaveBeenCalledWith('clinic:clinic-uuid');
+    expect(ioEmit).toHaveBeenCalledWith('dashboard:refresh');
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true, data: populated }));
+    expect(next).not.toHaveBeenCalled();
   });
 });
