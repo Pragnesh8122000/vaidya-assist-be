@@ -7,6 +7,13 @@ const patientController = require('../controllers/patientAppointmentController')
 // All patient routes require authentication
 router.use(auth);
 
+// The doctor directory is narrowed by the patient's profile. An account without
+// one (e.g. a staff or doctor login) would get every clinic's doctors.
+const requirePatientProfile = (req, res, next) => {
+  if (req.user.patientProfile) return next();
+  res.status(404).json({ success: false, message: 'Patient profile not found.' });
+};
+
 // Profile routes
 router.get('/me', checkPermission('view_own_profile'), patientController.getPatientProfile);
 router.put('/me', checkPermission('update_own_profile'), patientController.updatePatientProfile);
@@ -19,10 +26,10 @@ router.put('/me/dependents/:id', checkPermission('update_own_profile'), patientC
 router.delete('/me/dependents/:id', checkPermission('update_own_profile'), patientController.removeDependent);
 
 // Doctor search
-router.get('/doctors', checkPermission('view_own_appointments'), patientController.getDoctors);
+router.get('/doctors', checkPermission('view_own_appointments'), requirePatientProfile, patientController.getDoctors);
 
 // Doctor availability — SEC-12: rate-limit the polling-heavy slot endpoint.
-router.get('/doctors/:doctorId/slots', portalReadLimiter, checkPermission('view_own_appointments'), patientController.getAvailableSlots);
+router.get('/doctors/:doctorId/slots', portalReadLimiter, checkPermission('view_own_appointments'), requirePatientProfile, patientController.getAvailableSlots);
 
 // Appointment routes
 router.post('/appointments', portalWriteLimiter, checkPermission('book_appointment'), patientController.bookAppointment);
