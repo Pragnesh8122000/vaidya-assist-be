@@ -142,8 +142,8 @@ describe('googleAuth controller', () => {
 
     await googleAuth(req, res, jest.fn());
 
-    // Should update authProvider to 'both' (linking Google to password account)
-    expect(existingUser.authProvider).toBe('both');
+    // The first link leaves Google as the only sign-in method
+    expect(existingUser.authProvider).toBe('google');
     expect(existingUser.googleId).toBe('google-12345');
     expect(existingUser.save).toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(200);
@@ -314,7 +314,7 @@ describe('googleAuth controller', () => {
 
     await googleAuth(req, res, jest.fn());
 
-    expect(existingUser.authProvider).toBe('both');
+    expect(existingUser.authProvider).toBe('google');
     expect(existingUser.googleId).toBe('google-12345');
     expect(res.status).toHaveBeenCalledWith(200);
   });
@@ -365,7 +365,7 @@ describe('googleAuth controller', () => {
 
     // Controller updates user (googleId, authProvider) then saves BEFORE
     // checking isActive. The save must succeed for the check to be reached.
-    expect(deactivatedUser.authProvider).toBe('both');
+    expect(deactivatedUser.authProvider).toBe('google');
     expect(deactivatedUser.googleId).toBe('google-12345');
     expect(res.status).toHaveBeenCalledWith(401);
     expect(res.json).toHaveBeenCalledWith(
