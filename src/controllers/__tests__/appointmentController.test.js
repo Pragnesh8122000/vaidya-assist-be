@@ -7,8 +7,10 @@ const {
   deleteAppointment,
 } = require('../appointmentController');
 const Appointment = require('../../models/Appointment');
+const Patient = require('../../models/Patient');
 
 jest.mock('../../models/Appointment');
+jest.mock('../../models/Patient');
 
 // A future date (today + N days, YYYY-MM-DD) used wherever a valid upcoming
 // booking date is needed. Hardcoded dates rot as the clock advances and start
@@ -200,6 +202,33 @@ describe('appointmentController create/update/delete', () => {
 
     expect(res.status).toHaveBeenCalledWith(409);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ message: 'This time slot is already booked.' }));
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('createAppointment returns 409 when the doctor already has that slot', async () => {
+    Patient.exists.mockResolvedValue({ _id: 'patient-id' });
+    Appointment.findOne.mockResolvedValue({ _id: 'other-appointment' });
+
+    const req = {
+      body: { patient: 'patient-id', date: futureDate(), time: '10:00' },
+      user: { _id: 'doc-id', clinicId: 'clinic-uuid' },
+      clinicId: 'clinic-uuid',
+      app: createApp(),
+    };
+    const res = createRes();
+    const next = jest.fn();
+
+    await createAppointment(req, res, next);
+
+    expect(Appointment.findOne).toHaveBeenCalledWith(expect.objectContaining({
+      doctor: 'doc-id',
+      time: '10:00',
+      status: { $ne: 'Cancelled' },
+      deletedAt: null,
+    }));
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ message: 'This time slot is already booked.' }));
+    expect(Appointment.create).not.toHaveBeenCalled();
     expect(next).not.toHaveBeenCalled();
   });
 

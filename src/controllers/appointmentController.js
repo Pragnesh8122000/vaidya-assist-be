@@ -1,7 +1,7 @@
 const Appointment = require('../models/Appointment');
 const Patient = require('../models/Patient');
 const { validateStatusTransition } = require('../models/Appointment');
-const { SLOT_TAKEN_MESSAGE } = require('../utils/appointmentSlots');
+const { SLOT_TAKEN_MESSAGE, isSlotTaken } = require('../utils/appointmentSlots');
 const { startOfDayUTC, endOfDayUTC, getTodayRangeUTC } = require('../utils/date');
 const { buildAliasQuery } = require('../utils/resolveByIdOrCode');
 
@@ -233,6 +233,12 @@ exports.createAppointment = async (req, res, next) => {
 
     // Remove fields that should not be set from the request.
     delete payload.clinic;
+
+    // The unique index does not guard this on every database, so check first,
+    // as patient booking and rescheduling do. A cancelled entry holds no slot.
+    if (payload.status !== 'Cancelled' && await isSlotTaken(payload.doctor, payload.date, payload.time)) {
+      return res.status(409).json({ success: false, message: SLOT_TAKEN_MESSAGE });
+    }
 
     const appointment = await Appointment.create(payload);
     const populated = await Appointment.findById(appointment._id)
