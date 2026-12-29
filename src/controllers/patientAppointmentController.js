@@ -7,6 +7,7 @@ const fs = require('fs');
 const { fetchDoctors } = require('../utils/doctorQuery');
 const { startOfDayUTC } = require('../utils/date');
 const { buildAliasQuery } = require('../utils/resolveByIdOrCode');
+const emitDashboardRefresh = require('../utils/emitDashboardRefresh');
 const {
   SLOT_TAKEN_MESSAGE,
   DEFAULT_SLOT_GRID,
@@ -106,22 +107,20 @@ exports.updatePatientProfile = async (req, res, next) => {
 // previous permissive behavior (see bookAppointment clinic-consistency check).
 exports.getDoctors = async (req, res, next) => {
   try {
-    const { search } = req.query;
-    // CR-1: scope to the patient's own clinic so a patient cannot see doctors
-    // from other clinics. The patient's clinicId lives on their Patient profile
-    // (the User.clinicId for patients is a random uuid default, not a real
-    // clinic), so we read it from there. Self-registered patients without a
-    // clinicId keep the previous permissive behavior (no clinicId in the
-    // fetchDoctors call). The guard also keeps the call signature identical to
-    // the pre-fix behavior when no patient profile is available.
-    let clinicId;
-    if (req.user && req.user.patientProfile) {
-      const patient = await Patient.findById(req.user.patientProfile).select('clinicId');
-      clinicId = patient && patient.clinicId ? patient.clinicId : undefined;
+    if (!req.user.patientProfile) {
+      return res.status(404).json({ success: false, message: 'Patient profile not found.' });
     }
-    const options = { search };
-    if (clinicId) options.clinicId = clinicId;
-    const result = await fetchDoctors(options);
+
+    const patient = await Patient.findById(req.user.patientProfile).select('clinicId');
+    if (!patient || !patient.clinicId) {
+      return res.status(409).json({
+        success: false,
+        message: 'Your account is not assigned to a clinic. Please contact support to finish onboarding.',
+      });
+    }
+
+    const { search } = req.query;
+    const result = await fetchDoctors({ search, clinicId: patient.clinicId });
     res.json({ success: true, ...result });
   } catch (error) {
     next(error);
@@ -161,6 +160,16 @@ exports.bookAppointment = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Patient profile not found.' });
     }
 
+    // CR-1: patients must be assigned to a clinic to book. Without a clinicId,
+    // self-registered users could otherwise view and book doctors from other
+    // clinics. Reject early with a clear onboarding message.
+    if (!patient.clinicId) {
+      return res.status(409).json({
+        success: false,
+        message: 'Your account is not assigned to a clinic. Please contact support to finish onboarding.',
+      });
+    }
+
     // Resolve "booking for" metadata. `patient` always remains the registered
     // portal user (the booker); bookedFor records the actual subject.
     let bookedFor = { type: 'myself', dependentName: patient.name };
@@ -188,12 +197,9 @@ exports.bookAppointment = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid doctor selected.' });
     }
 
-    // CR-1: validate clinic consistency. When the patient HAS a clinicId, the
-    // doctor MUST be in the same clinic — reject with 409 otherwise. Patients
-    // without a clinicId (self-registered, registration form did not send one)
-    // keep the previous permissive behavior so they can still book; the
-    // appointment is stamped with the doctor's clinicId below regardless.
-    if (patient.clinicId && (!doctor.clinicId || doctor.clinicId !== patient.clinicId)) {
+    // CR-1: validate clinic consistency. The patient now MUST have a clinicId
+    // (enforced above), so the doctor must be in the same clinic.
+    if (!doctor.clinicId || doctor.clinicId !== patient.clinicId) {
       return res.status(409).json({ success: false, message: 'Doctor not available in your clinic.' });
     }
 
@@ -216,11 +222,13 @@ exports.bookAppointment = async (req, res, next) => {
       bookedFor,
       createdBy: req.user._id,
       // Inherit the doctor's clinic so the appointment is visible to clinic staff.
-      clinicId: doctor.clinicId || req.clinicId,
+      clinicId: doctor.clinicId,
     });
 
     const populated = await Appointment.findById(appointment._id)
       .populate('doctor', 'name email');
+
+    emitDashboardRefresh(req, doctor.clinicId);
 
     res.status(201).json({ success: true, data: populated });
   } catch (error) {
@@ -337,6 +345,8 @@ exports.cancelAppointment = async (req, res, next) => {
     }
 
     appointment.status = 'Cancelled';
+    appointment.lastStatusChangedBy = req.user._id;
+    appointment.lastStatusChangedAt = new Date();
     await appointment.save();
 
     const populated = await Appointment.findById(appointment._id)
@@ -364,6 +374,7 @@ exports.cancelAppointment = async (req, res, next) => {
       };
       io.to(`user:${doctorId}`).emit('appointment:statusUpdate', doctorPayload);
       io.to(`user:${patientUserId}`).emit('appointment:statusUpdate', patientPayload);
+      emitDashboardRefresh(req, appointment.clinicId);
     }
 
     res.json({ success: true, data: populated });
@@ -432,6 +443,8 @@ exports.rescheduleAppointment = async (req, res, next) => {
 
     appointment.date = newDate;
     appointment.time = time;
+    appointment.lastStatusChangedBy = req.user._id;
+    appointment.lastStatusChangedAt = new Date();
     await appointment.save();
 
     const populated = await Appointment.findById(appointment._id)
@@ -447,6 +460,7 @@ exports.rescheduleAppointment = async (req, res, next) => {
       const patientUserId = req.user._id;
       io.to(`user:${doctorId}`).emit('appointment:updated', stripPatientPhone(populated));
       io.to(`user:${patientUserId}`).emit('appointment:updated', stripDoctorEmail(populated));
+      emitDashboardRefresh(req, appointment.clinicId);
     }
 
     res.json({ success: true, data: populated });
