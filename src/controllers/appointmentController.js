@@ -189,6 +189,32 @@ exports.getAppointment = async (req, res, next) => {
   }
 };
 
+// Fields a client may set. Anything else in the body is ignored, operator keys
+// included. `patient` is fixed once the appointment exists.
+const CREATE_FIELDS = ['patient', 'date', 'time', 'endTime', 'status', 'reason', 'notes'];
+const UPDATE_FIELDS = CREATE_FIELDS.filter((field) => field !== 'patient');
+
+// Copy the listed fields. Each must be plain text; `invalid` names any that are not.
+function pickFields(body, fields) {
+  const values = {};
+  const invalid = [];
+  for (const field of fields) {
+    const value = body?.[field];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string') values[field] = value;
+    else invalid.push(field);
+  }
+  return { values, invalid };
+}
+
+function invalidFieldsResponse(res, invalid) {
+  return res.status(400).json({
+    success: false,
+    message: 'Validation Error',
+    errors: invalid.map((field) => `${field} must be text.`),
+  });
+}
+
 // Validate the fields required for an appointment.
 function validateAppointmentBody(body) {
   const { patient, date, time } = body;
@@ -209,14 +235,25 @@ exports.createAppointment = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Validation Error', errors: validationErrors });
     }
 
+    const { values, invalid } = pickFields(req.body, CREATE_FIELDS);
+    if (invalid.length) return invalidFieldsResponse(res, invalid);
+
+    const clinicId = req.user.clinicId || req.clinicId;
+    if (!clinicId) {
+      return res.status(403).json({ success: false, message: 'No clinic is associated with this account.' });
+    }
+    if (!await Patient.exists({ _id: values.patient, clinicId })) {
+      return res.status(404).json({ success: false, message: 'Patient not found.' });
+    }
+
     // The agent-service may send a UUID doctorId, but Mongo expects the
     // authenticated user's ObjectId. Force the doctor to the current user
     // (the agent always calls on behalf of the doctor who owns the token).
     const payload = {
-      ...req.body,
+      ...values,
       doctor: req.user._id,
       createdBy: req.user._id,
-      clinicId: req.user.clinicId || req.clinicId,
+      clinicId,
     };
 
     // Normalize the date to UTC midnight so the separate `time` string fully
@@ -230,9 +267,6 @@ exports.createAppointment = async (req, res, next) => {
     if (payload.date && payload.date.getTime() < startOfDayUTC(new Date()).getTime()) {
       return res.status(400).json({ success: false, message: 'Cannot book an appointment in the past.' });
     }
-
-    // Remove fields that should not be set from the request.
-    delete payload.clinic;
 
     const appointment = await Appointment.create(payload);
     const populated = await Appointment.findById(appointment._id)
@@ -271,17 +305,8 @@ exports.updateAppointment = async (req, res, next) => {
     if (req.clinicId) extra.clinicId = req.clinicId;
     const query = buildAliasQuery(req.params.id, 'displayId', extra);
 
-    // Prevent mass-assignment of identity/scoping fields.
-    const allowedUpdates = { ...req.body };
-    delete allowedUpdates._id;
-    delete allowedUpdates.doctor;
-    delete allowedUpdates.patient;
-    delete allowedUpdates.clinicId;
-    delete allowedUpdates.clinic;
-    delete allowedUpdates.createdBy;
-    // BE-16: audit fields are server-controlled, never client-set.
-    delete allowedUpdates.lastStatusChangedBy;
-    delete allowedUpdates.lastStatusChangedAt;
+    const { values: allowedUpdates, invalid } = pickFields(req.body, UPDATE_FIELDS);
+    if (invalid.length) return invalidFieldsResponse(res, invalid);
 
     if (allowedUpdates.date) {
       allowedUpdates.date = startOfDayUTC(allowedUpdates.date);
@@ -306,10 +331,6 @@ exports.updateAppointment = async (req, res, next) => {
       // BE-16: stamp the audit trail for the actor changing the status.
       allowedUpdates.lastStatusChangedBy = req.user ? req.user._id : undefined;
       allowedUpdates.lastStatusChangedAt = new Date();
-    } else if (allowedUpdates.status && allowedUpdates.status === existing.status) {
-      // Status not actually changing — don't touch the audit trail.
-      delete allowedUpdates.lastStatusChangedBy;
-      delete allowedUpdates.lastStatusChangedAt;
     }
 
     // BE-7: when date or time changes, re-validate past-date + slot conflict.

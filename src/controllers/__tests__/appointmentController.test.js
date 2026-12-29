@@ -7,8 +7,10 @@ const {
   deleteAppointment,
 } = require('../appointmentController');
 const Appointment = require('../../models/Appointment');
+const Patient = require('../../models/Patient');
 
 jest.mock('../../models/Appointment');
+jest.mock('../../models/Patient');
 
 // A future date (today + N days, YYYY-MM-DD) used wherever a valid upcoming
 // booking date is needed. Hardcoded dates rot as the clock advances and start
@@ -149,6 +151,8 @@ describe('appointmentController create/update/delete', () => {
   });
 
   it('createAppointment creates and populates an appointment', async () => {
+    Patient.exists.mockResolvedValue({ _id: 'patient-id' });
+    Appointment.findOne.mockResolvedValue(null);
     const created = { _id: 'apt-id' };
     const populated = { _id: 'apt-id', patient: { name: 'Amit' } };
 
@@ -183,6 +187,8 @@ describe('appointmentController create/update/delete', () => {
   });
 
   it('createAppointment returns 409 on duplicate slot', async () => {
+    Patient.exists.mockResolvedValue({ _id: 'patient-id' });
+    Appointment.findOne.mockResolvedValue(null);
     const err = new Error('Duplicate key');
     err.code = 11000;
     Appointment.create.mockRejectedValue(err);
@@ -284,3 +290,155 @@ describe('appointmentController create/update/delete', () => {
   });
 });
 
+
+describe('appointmentController accepted fields', () => {
+  const aptId = '507f1f77bcf86cd799439011';
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  function createReq(body) {
+    return {
+      params: { id: aptId },
+      body,
+      user: { _id: 'doc-id', clinicId: 'clinic-a' },
+      clinicId: 'clinic-a',
+      app: { get: jest.fn() },
+    };
+  }
+
+  function booking(extra = {}) {
+    return { patient: 'patient-id', date: futureDate(), time: '10:00', ...extra };
+  }
+
+  function mockCreate() {
+    Patient.exists.mockResolvedValue({ _id: 'patient-id' });
+    Appointment.findOne.mockResolvedValue(null);
+    Appointment.create.mockResolvedValue({ _id: aptId });
+    Appointment.findById.mockReturnValue(createPopulateChain({ _id: aptId }, 3));
+  }
+
+  function mockUpdate() {
+    Appointment.findOne.mockReturnValue({
+      select: jest.fn().mockResolvedValue({
+        _id: aptId, status: 'Waiting', doctor: 'doc-id', date: new Date(futureDate()), time: '10:00',
+      }),
+    });
+    Appointment.validateStatusTransition.mockReturnValue(true);
+    Appointment.findOneAndUpdate.mockReturnValue(createPopulateChain({ _id: aptId }, 2));
+  }
+
+  it('createAppointment ignores fields outside the list', async () => {
+    mockCreate();
+
+    await createAppointment(createReq(booking({
+      status: 'Waiting',
+      reason: 'Checkup',
+      notes: 'n',
+      clinic: 'clinic-b',
+      clinicId: 'clinic-b',
+      doctor: 'other-doc',
+      displayId: 'APP_1',
+      deletedAt: '2020-01-01',
+      prescription: { notes: 'x' },
+      lastStatusChangedBy: 'someone',
+    })), createRes(), jest.fn());
+
+    expect(Appointment.create.mock.calls[0][0]).toEqual({
+      patient: 'patient-id',
+      date: expect.any(Date),
+      time: '10:00',
+      status: 'Waiting',
+      reason: 'Checkup',
+      notes: 'n',
+      doctor: 'doc-id',
+      createdBy: 'doc-id',
+      clinicId: 'clinic-a',
+    });
+  });
+
+  it('createAppointment returns 404 for a patient outside the clinic', async () => {
+    mockCreate();
+    Patient.exists.mockResolvedValue(null);
+    const res = createRes();
+
+    await createAppointment(createReq(booking()), res, jest.fn());
+
+    expect(Patient.exists).toHaveBeenCalledWith({ _id: 'patient-id', clinicId: 'clinic-a' });
+    expect(res.status).toHaveBeenCalledWith(404);
+    expect(Appointment.create).not.toHaveBeenCalled();
+  });
+
+  it('createAppointment refuses an account with no clinic', async () => {
+    mockCreate();
+    const req = createReq(booking());
+    req.user = { _id: 'doc-id' };
+    delete req.clinicId;
+    const res = createRes();
+
+    await createAppointment(req, res, jest.fn());
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(Appointment.create).not.toHaveBeenCalled();
+  });
+
+  it.each(['patient', 'date', 'status', 'notes'])('createAppointment rejects a non-text %s', async (field) => {
+    mockCreate();
+    const res = createRes();
+
+    await createAppointment(createReq(booking({ [field]: { $ne: null } })), res, jest.fn());
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(Appointment.create).not.toHaveBeenCalled();
+  });
+
+  it('updateAppointment passes no operator through to the database', async () => {
+    mockUpdate();
+
+    await updateAppointment(createReq({
+      $set: { clinicId: 'clinic-b', patient: 'other' },
+      $unset: { deletedAt: 1 },
+      'prescription.notes': 'x',
+      displayId: 'APP_1',
+    }), createRes(), jest.fn());
+
+    expect(Appointment.findOneAndUpdate.mock.calls[0][1]).toEqual({});
+  });
+
+  it('updateAppointment keeps normal edits', async () => {
+    mockUpdate();
+    Appointment.findOne.mockReturnValueOnce({
+      select: jest.fn().mockResolvedValue({
+        _id: aptId, status: 'Waiting', doctor: 'doc-id', date: new Date(futureDate()), time: '10:00',
+      }),
+    }).mockResolvedValueOnce(null);
+    const next = jest.fn();
+
+    // The web form sends every field, patient included.
+    await updateAppointment(createReq({
+      patient: 'patient-id', date: futureDate(9), time: '11:00', status: 'Confirmed', reason: '', notes: 'n',
+    }), createRes(), next);
+
+    expect(Appointment.findOneAndUpdate.mock.calls[0][1]).toEqual({
+      date: expect.any(Date),
+      time: '11:00',
+      status: 'Confirmed',
+      reason: '',
+      notes: 'n',
+      lastStatusChangedBy: 'doc-id',
+      lastStatusChangedAt: expect.any(Date),
+    });
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('updateAppointment rejects a non-text value', async () => {
+    mockUpdate();
+    const res = createRes();
+
+    await updateAppointment(createReq({ notes: { $gt: '' } }), res, jest.fn());
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(Appointment.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+});
