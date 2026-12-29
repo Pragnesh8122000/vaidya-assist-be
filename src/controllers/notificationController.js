@@ -29,7 +29,8 @@ exports.getNotifications = async (req, res, next) => {
 // Mark notification as read
 exports.markAsRead = async (req, res, next) => {
   try {
-    await Notification.findByIdAndUpdate(req.params.id, { read: true });
+    // Scoped to the owner: an id alone must not reach another user's notification.
+    await Notification.findOneAndUpdate({ _id: req.params.id, user: req.user._id }, { read: true });
     res.json({ success: true, message: 'Marked as read.' });
   } catch (error) {
     next(error);

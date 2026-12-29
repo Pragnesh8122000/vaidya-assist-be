@@ -25,7 +25,10 @@ const setupSocket = (io) => {
     console.log(`User connected: ${socket.user.name} (${socket.user._id})`);
 
     // Track online status
-    onlineUsers.set(socket.user._id.toString(), socket.id);
+    onlineUsers.set(socket.user._id.toString(), {
+      socketId: socket.id,
+      clinicId: socket.user.clinicId,
+    });
 
     // CR-3: join user-specific and clinic-specific rooms so emits can be
     // targeted instead of broadcast globally. The clinic room lets presence
@@ -44,7 +47,11 @@ const setupSocket = (io) => {
 
     // Get online users
     socket.on('users:getOnline', () => {
-      socket.emit('users:online', Array.from(onlineUsers.keys()));
+      // Same clinic only, like the presence events above.
+      const ids = [...onlineUsers]
+        .filter(([, presence]) => presence.clinicId === socket.user.clinicId)
+        .map(([userId]) => userId);
+      socket.emit('users:online', ids);
     });
 
     // Disconnect

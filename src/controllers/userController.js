@@ -2,12 +2,17 @@ const User = require('../models/User');
 const Role = require('../models/Role');
 const { buildAliasQuery } = require('../utils/resolveByIdOrCode');
 
-// CR-2: Doctor (role.slug === 'doctor') is the super-admin and bypasses
-// clinic scoping so they can manage staff across clinics. Every other
-// role (assistants/admins with `manage_assistants`) is scoped to their
-// own `req.clinicId` and cannot enumerate/update/delete users in other
-// clinics, nor assign/escalate anyone to the `doctor` super-admin role.
-const isSuperAdmin = (req) => !!(req.user && req.user.role && req.user.role.slug === 'doctor');
+// Every user query is limited to the caller's `req.clinicId`, doctors included:
+// public sign-up hands out the `doctor` role, so it grants no cross-clinic
+// access. It only decides who may assign the `doctor` role.
+const isDoctor = (req) => !!(req.user && req.user.role && req.user.role.slug === 'doctor');
+
+// Fail closed: a missing clinic must never turn into an unfiltered query.
+const refuseWithoutClinic = (req, res) => {
+  if (req.clinicId) return false;
+  res.status(403).json({ success: false, message: 'No clinic associated with this account.' });
+  return true;
+};
 
 // Fields a caller is allowed to set/update on a User. Anything else is
 // stripped to prevent mass assignment (e.g. `clinicId`, `password` hash,
@@ -46,13 +51,10 @@ const resolveRole = async (roleRef) => {
 // Get all users (assistants/staff)
 exports.getUsers = async (req, res, next) => {
   try {
-    const { role, search, page = 1, limit = 10 } = req.query;
-    const query = {};
+    if (refuseWithoutClinic(req, res)) return;
 
-    // CR-2: non-doctor callers only see users in their own clinic.
-    if (!isSuperAdmin(req)) {
-      query.clinicId = req.clinicId;
-    }
+    const { role, search, page = 1, limit = 10 } = req.query;
+    const query = { clinicId: req.clinicId };
 
     if (role) query.role = role;
     if (search) {
@@ -84,6 +86,8 @@ exports.getUsers = async (req, res, next) => {
 // Create user (assistant/staff)
 exports.createUser = async (req, res, next) => {
   try {
+    if (refuseWithoutClinic(req, res)) return;
+
     const { name, email, password, phone, role } = req.body;
 
     const existing = await User.findOne({ email });
@@ -91,27 +95,21 @@ exports.createUser = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Email already exists.' });
     }
 
-    // CR-2: a non-doctor caller cannot assign the `doctor` super-admin role.
+    // CR-2: a non-doctor caller cannot assign the `doctor` role.
     if (role) {
       const targetRole = await resolveRole(role);
-      if (targetRole && targetRole.slug === 'doctor' && !isSuperAdmin(req)) {
+      if (targetRole && targetRole.slug === 'doctor' && !isDoctor(req)) {
         return res.status(403).json({ success: false, message: 'Cannot assign doctor role' });
       }
     }
 
-    // CR-2: pin the new user to the caller's clinic for non-doctor staff.
-    // A doctor (super-admin) may specify `clinicId` in the body or rely on
-    // the User model's uuid default.
+    // The new user always joins the caller's clinic; a body `clinicId` is ignored.
     const payload = {
       name, email, password, phone,
       role,
-      createdBy: req.user._id
+      createdBy: req.user._id,
+      clinicId: req.clinicId
     };
-    if (isSuperAdmin(req)) {
-      if (req.body.clinicId) payload.clinicId = req.body.clinicId;
-    } else {
-      payload.clinicId = req.clinicId;
-    }
 
     const user = await User.create(payload);
 
@@ -125,6 +123,8 @@ exports.createUser = async (req, res, next) => {
 // Update user
 exports.updateUser = async (req, res, next) => {
   try {
+    if (refuseWithoutClinic(req, res)) return;
+
     // CR-2: build update strictly from an allow-list to prevent mass
     // assignment of `clinicId`, `password`, `refreshToken`, `doctorId`, etc.
     const update = {};
@@ -137,20 +137,14 @@ exports.updateUser = async (req, res, next) => {
     // CR-2: a non-doctor caller cannot escalate anyone to `doctor`.
     if (update.role) {
       const targetRole = await resolveRole(update.role);
-      if (targetRole && targetRole.slug === 'doctor' && !isSuperAdmin(req)) {
+      if (targetRole && targetRole.slug === 'doctor' && !isDoctor(req)) {
         return res.status(403).json({ success: false, message: 'Cannot escalate to doctor role' });
       }
     }
 
-    // CR-2: scope the lookup to the caller's clinic for non-doctor staff so
-    // they cannot touch users in other clinics. `clinicId` is already
-    // stripped from `update` by the allow-list, so it cannot be changed.
-    const extra = {};
-    if (!isSuperAdmin(req)) {
-      extra.clinicId = req.clinicId;
-    }
-
-    const query = buildAliasQuery(req.params.id, 'username', extra);
+    // `clinicId` is already stripped from `update` by the allow-list, so a user
+    // cannot be moved to another clinic.
+    const query = buildAliasQuery(req.params.id, 'username', { clinicId: req.clinicId });
     const user = await User.findOneAndUpdate(query, update, { new: true }).populate('role');
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found.' });
@@ -165,13 +159,9 @@ exports.updateUser = async (req, res, next) => {
 // Delete user
 exports.deleteUser = async (req, res, next) => {
   try {
-    // CR-2: scope the lookup to the caller's clinic for non-doctor staff.
-    const extra = {};
-    if (!isSuperAdmin(req)) {
-      extra.clinicId = req.clinicId;
-    }
+    if (refuseWithoutClinic(req, res)) return;
 
-    const query = buildAliasQuery(req.params.id, 'username', extra);
+    const query = buildAliasQuery(req.params.id, 'username', { clinicId: req.clinicId });
     const user = await User.findOneAndDelete(query);
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found.' });

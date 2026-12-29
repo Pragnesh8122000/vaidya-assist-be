@@ -25,13 +25,13 @@ describe('doctorController', () => {
     };
     fetchDoctors.mockResolvedValue(result);
 
-    const req = { query: {} };
+    const req = { query: {}, clinicId: 'clinic-a' };
     const res = createRes();
     const next = jest.fn();
 
     await getDoctors(req, res, next);
 
-    expect(fetchDoctors).toHaveBeenCalledWith({ page: undefined, limit: undefined, search: undefined });
+    expect(fetchDoctors).toHaveBeenCalledWith({ page: undefined, limit: undefined, search: undefined, clinicId: 'clinic-a' });
     expect(res.json).toHaveBeenCalledWith({ success: true, ...result });
     expect(next).not.toHaveBeenCalled();
   });
@@ -39,13 +39,13 @@ describe('doctorController', () => {
   it('passes query params to fetchDoctors', async () => {
     fetchDoctors.mockResolvedValue({ data: [], count: 0, pagination: { total: 0, page: 2, pages: 0, limit: 10 } });
 
-    const req = { query: { page: '2', limit: '10', search: 'Rajesh' } };
+    const req = { query: { page: '2', limit: '10', search: 'Rajesh' }, clinicId: 'clinic-a' };
     const res = createRes();
     const next = jest.fn();
 
     await getDoctors(req, res, next);
 
-    expect(fetchDoctors).toHaveBeenCalledWith({ page: '2', limit: '10', search: 'Rajesh' });
+    expect(fetchDoctors).toHaveBeenCalledWith({ page: '2', limit: '10', search: 'Rajesh', clinicId: 'clinic-a' });
     expect(res.json).toHaveBeenCalled();
   });
 
@@ -53,12 +53,31 @@ describe('doctorController', () => {
     const error = new Error('DB failure');
     fetchDoctors.mockRejectedValue(error);
 
-    const req = { query: {} };
+    const req = { query: {}, clinicId: 'clinic-a' };
     const res = createRes();
     const next = jest.fn();
 
     await getDoctors(req, res, next);
 
     expect(next).toHaveBeenCalledWith(error);
+  });
+
+  it('does not let a doctor account list other clinics', async () => {
+    fetchDoctors.mockResolvedValue({ data: [] });
+
+    const req = { query: {}, clinicId: 'clinic-a', user: { role: { slug: 'doctor' } } };
+
+    await getDoctors(req, createRes(), jest.fn());
+
+    expect(fetchDoctors.mock.calls[0][0].clinicId).toBe('clinic-a');
+  });
+
+  it('refuses a request with no clinic', async () => {
+    const res = createRes();
+
+    await getDoctors({ query: {} }, res, jest.fn());
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(fetchDoctors).not.toHaveBeenCalled();
   });
 });

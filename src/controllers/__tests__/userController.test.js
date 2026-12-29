@@ -3,6 +3,10 @@ const {
   updateRole,
   deleteRole,
   getRoles,
+  getUsers,
+  createUser,
+  updateUser,
+  deleteUser,
 } = require('../userController');
 const User = require('../../models/User');
 const Role = require('../../models/Role');
@@ -117,5 +121,85 @@ describe('userController role allowlists (SEC-7)', () => {
     expect(res.json).toHaveBeenCalledWith(
       expect.objectContaining({ success: true, data: [{ _id: 'role-id', name: 'Nurse' }] })
     );
+  });
+});
+
+// A doctor account comes from public sign-up, so it must stay inside its clinic.
+describe('userController clinic isolation', () => {
+  const doctorA = (extra = {}) => ({
+    query: {},
+    params: { id: 'staff.of.b' },
+    body: {},
+    clinicId: 'clinic-a',
+    user: { _id: 'doctor-a', role: { slug: 'doctor' } },
+    ...extra,
+  });
+
+  const listChain = () => ({
+    populate: jest.fn().mockReturnThis(),
+    sort: jest.fn().mockReturnThis(),
+    skip: jest.fn().mockReturnThis(),
+    limit: jest.fn().mockResolvedValue([]),
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('getUsers lists only the doctor\'s own clinic', async () => {
+    User.countDocuments.mockResolvedValue(0);
+    User.find.mockReturnValue(listChain());
+
+    await getUsers(doctorA({ query: { clinicId: 'clinic-b' } }), createRes(), jest.fn());
+
+    expect(User.countDocuments).toHaveBeenCalledWith({ clinicId: 'clinic-a' });
+    expect(User.find).toHaveBeenCalledWith({ clinicId: 'clinic-a' });
+  });
+
+  it('createUser ignores a clinicId in the body', async () => {
+    User.findOne.mockResolvedValue(null);
+    User.create.mockResolvedValue({ _id: 'new-id' });
+    User.findById.mockReturnValue({ populate: jest.fn().mockResolvedValue({ _id: 'new-id' }) });
+
+    await createUser(doctorA({ body: { name: 'N', email: 'n@x.com', password: 'secret1', clinicId: 'clinic-b' } }), createRes(), jest.fn());
+
+    expect(User.create.mock.calls[0][0].clinicId).toBe('clinic-a');
+  });
+
+  it('updateUser cannot reach another clinic\'s user', async () => {
+    User.findOneAndUpdate.mockReturnValue({ populate: jest.fn().mockResolvedValue(null) });
+    const res = createRes();
+
+    await updateUser(doctorA({ body: { isActive: false } }), res, jest.fn());
+
+    expect(User.findOneAndUpdate.mock.calls[0][0].clinicId).toBe('clinic-a');
+    expect(res.status).toHaveBeenCalledWith(404);
+  });
+
+  it('deleteUser cannot reach another clinic\'s user', async () => {
+    User.findOneAndDelete.mockResolvedValue(null);
+    const res = createRes();
+
+    await deleteUser(doctorA(), res, jest.fn());
+
+    expect(User.findOneAndDelete.mock.calls[0][0].clinicId).toBe('clinic-a');
+    expect(res.status).toHaveBeenCalledWith(404);
+  });
+
+  it.each([
+    ['getUsers', getUsers],
+    ['createUser', createUser],
+    ['updateUser', updateUser],
+    ['deleteUser', deleteUser],
+  ])('%s refuses a request with no clinic', async (name, handler) => {
+    const res = createRes();
+
+    await handler(doctorA({ clinicId: undefined }), res, jest.fn());
+
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(User.find).not.toHaveBeenCalled();
+    expect(User.create).not.toHaveBeenCalled();
+    expect(User.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(User.findOneAndDelete).not.toHaveBeenCalled();
   });
 });
